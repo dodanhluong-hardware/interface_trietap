@@ -5794,7 +5794,7 @@ const VX_STORE = { gate: 'spGateUnlocked', ns: 'spNsUnlocked', idle: 'spIdleUnlo
 const VX_NAMES = { gate: 'Cổng tiếng mic', ns: 'Giảm nhiễu mic (thử nghiệm)', idle: 'Im lặng khi không dùng' };
 const VX_TAB = (id) => (id === 'pregain' ? 'Kênh Trái, Phải, Sub và Mic'
   : id === 'auxgate' ? 'Xử lý nhạc'
-    : ['idle', 'prio', 'shop', 'limit', 'start', 'amp', 'dacmic'].includes(id) ? 'Hệ thống' : 'Mic');
+    : ['idle', 'prio', 'shop', 'limit', 'start', 'amp', 'dacmic', 'power'].includes(id) ? 'Hệ thống' : 'Mic');
 const IDLE_DEFAULT = { idleThr: -70, idleHold: 2000, idleDac: 1 };
 const vxUnlocked = new Set();
 Object.entries(VX_STORE).forEach(([id, key]) => {
@@ -7413,5 +7413,141 @@ function renderX7Ui() {
     ['dacmic', 'dacmic', () => connected && x7Supported() && !!x7State && vxOk() && extState.vxFmt >= 2,
       () => ({ ...cfgPick(extState, ['idleThr', 'idleHold']), ...cfgPick(x7State, ['dmOn', 'dmDetect', 'dmThr', 'dmHold', 'dmLinger']) })]);
   Object.assign(CFG_PRO_RANGE, { dmOn: [0, 1], dmDetect: [-80, -20], dmThr: [-90, -50], dmHold: [100, 10000], dmLinger: [500, 30000] });
+}
+renderVxUi();
+
+/* ===== 20261224: Bảo vệ sụt áp (mã open-power), firmware -152 =====
+ * ext 0xAE = mức sụt, đơn vị 0,1 V (0 = tắt bảo vệ). Đọc ở trang 0x10 của event 0x8A:
+ * byte 5 mức đang dùng, 6/7/8 nhỏ nhất/lớn nhất/mặc định, 9-10 số lần đã ngắt loa, 11-12 điện áp thấp nhất (mV),
+ * 13-14 điện áp hiện tại (mV), 15 bit0 = đang ngắt, 16 = số giây tự mở lại chậm nhất.
+ * Gói 0x85 byte 7 bit 4 = có lần ngắt mới từ gói trước. Firmware cũ không gửi trang 0x10: thẻ báo cần bản -152. */
+Object.assign(EXT_ID, { pwrDrop: 0xae });
+VX_CODES[0x126afb0a] = 'power'; // extCodeHash('open-power')
+VX_STORE.power = 'spPowerUnlocked';
+VX_NAMES.power = 'Bảo vệ sụt áp';
+try { if (localStorage.getItem(VX_STORE.power) === '1') vxUnlocked.add('power'); } catch (_) { /* bỏ qua */ }
+let pwState = null; // trang 0x10
+let pwMissing = false; // đã có trang 0 mà không thấy trang 0x10: firmware cũ
+let pwMissTimer = 0;
+let pwLatchedPrev = null; // null = chưa nhận gói nguồn nào từ lần kết nối này
+let pwUi = null;
+const pwVolts = (mv) => `${(mv / 1000).toFixed(2)} V`;
+
+function buildPwUi() {
+  if (pwUi) return;
+  const anchor = document.querySelector('.power-status-card');
+  if (!anchor) return;
+  const card = vxCard('power', `Bảo vệ sụt áp ${codeBadge()}`,
+    '<div class="ext-sliders"></div>'
+    + '<dl class="power-status-grid">'
+    + '<div><dt>Trạng thái</dt><dd class="pw-state">—</dd></div>'
+    + '<div><dt>Số lần đã ngắt loa</dt><dd class="pw-count">—</dd></div>'
+    + '<div><dt>Điện áp thấp nhất</dt><dd class="pw-min">—</dd></div>'
+    + '</dl>'
+    + '<div class="tone-cal-actions"><button type="button" class="vx-default">Về mặc định</button><button type="button" class="pw-refresh">Đọc lại từ mạch</button></div>'
+    + '<p class="system-note">Khi điện áp nguồn tụt quá <strong>Mức sụt</strong> so với lúc bình thường, mạch tắt ampli qua chân MUTE (A16) để loa không bị "bụp". '
+    + 'Nguồn ổn định lại 1 giây thì loa tự mở; chậm nhất sau 5 giây mạch cũng tự mở lại, không cần tắt bật nguồn. '
+    + 'Nhạc và DAC không bị tắt: mạch không nối chân MUTE thì vẫn phát bình thường. Mức nhỏ thì nhạy (bass mạnh cũng có thể làm ngắt), mức lớn thì chỉ ngắt khi nguồn tụt sâu. '
+    + 'Số lần đã ngắt và điện áp thấp nhất tính từ lúc bật nguồn. Điện áp đo cùng cách với ô <strong>Nguồn thiết bị</strong>. Mặc định 3.0 V. Bấm <strong>Lưu</strong> để giữ.</p>');
+  card.classList.add('system-control-card');
+  anchor.after(card);
+  const ui = { card, body: card.querySelector('.vx-body'), sliders: {} };
+  ui.sliders.pwrDrop = extSlider(card.querySelector('.ext-sliders'), {
+    label: 'Mức sụt', min: 0, max: 100, step: 5,
+    fmt: (x) => (x ? `${(x / 10).toFixed(1)} V` : 'Tắt bảo vệ'),
+    onInput: (x) => { if (pwState) pwState.drop = x; sendExt('pwrDrop', x); renderPwUi(); },
+  });
+  card.querySelector('.vx-default').addEventListener('click', () => {
+    if (!pwState) return;
+    pwState.drop = pwState.def;
+    sendExt('pwrDrop', pwState.def, 0);
+    renderPwUi();
+  });
+  card.querySelector('.pw-refresh').addEventListener('click', () => { if (connected) sendTx('ext-get'); });
+  pwUi = ui;
+}
+
+function renderPwUi() {
+  buildPwUi();
+  if (!pwUi) return;
+  const card = pwUi.card;
+  card.hidden = !vxUnlocked.has('power');
+  vxLockRow('power');
+  const ok = connected && pwState != null;
+  const note = card.querySelector('.vx-note');
+  note.hidden = ok;
+  note.textContent = !connected ? 'Kết nối mạch để chỉnh.'
+    : pwMissing ? 'Firmware trên máy này chưa hỗ trợ (cần bản -152 trở lên).'
+      : 'Đang đọc thông số từ mạch...';
+  extDim(pwUi.body, !ok);
+  const set = (sel, text) => { card.querySelector(sel).textContent = text; };
+  if (!ok) { ['.pw-state', '.pw-count', '.pw-min'].forEach((s) => set(s, '—')); return; }
+  pwUi.sliders.pwrDrop.set(pwState.drop);
+  set('.pw-state', !pwState.drop ? 'Đã tắt bảo vệ' : pwState.latched ? 'Đang ngắt loa (nguồn sụt)' : 'Đang theo dõi nguồn');
+  set('.pw-count', String(pwState.count));
+  set('.pw-min', pwState.minMv ? pwVolts(pwState.minMv) : '—');
+}
+
+{
+  const baseParse = parseExtSnapshot;
+  parseExtSnapshot = function (bytes) {
+    if (bytes.length >= 20 && bytes[3] === 0x10) {
+      const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      pwState = bytes[4] >= 1 ? {
+        drop: bytes[5], def: bytes[8], count: v.getUint16(9, true),
+        minMv: v.getUint16(11, true), latched: bytes[15] & 1,
+      } : null;
+      pwMissing = pwState == null;
+      clearTimeout(pwMissTimer);
+      renderPwUi();
+      return !!extState;
+    }
+    const r = baseParse(bytes);
+    if (r && bytes[3] === 0) {
+      // -152 gửi trang 0x10 ngay sau trang 1; quá 4 giây không thấy là firmware cũ.
+      clearTimeout(pwMissTimer);
+      pwMissTimer = setTimeout(() => { if (connected && pwState == null) { pwMissing = true; renderPwUi(); } }, 4000);
+    }
+    return r;
+  };
+  const basePower = applyPowerStatus;
+  applyPowerStatus = function (value, bytes) {
+    const r = basePower(value, bytes);
+    if (!r) return r;
+    const latched = (bytes[7] & 2) !== 0;
+    const fresh = (bytes[7] & 16) !== 0;
+    const seen = pwLatchedPrev !== null;
+    const now = pwVolts(new DataView(value.buffer, value.byteOffset, value.byteLength).getUint16(3, true));
+    if (fresh && pwLatchedPrev === null && !latched) {
+      appendRxLog('Từ lúc bật nguồn, mạch đã có lần tắt ampli do nguồn sụt (xem số lần ở thẻ Bảo vệ sụt áp).');
+    } else if (latched && pwLatchedPrev !== true) {
+      appendRxLog(`Nguồn sụt: mạch đang tắt ampli qua chân MUTE (điện áp lúc này ${now}). Loa tự mở lại khi nguồn ổn định, chậm nhất sau 5 giây.`);
+    } else if (fresh) {
+      appendRxLog(`Vừa có lần nguồn sụt: mạch đã tắt ampli qua chân MUTE rồi tự mở lại (lúc này ${now}).`);
+    } else if (!latched && pwLatchedPrev === true) {
+      appendRxLog(`Nguồn ổn định lại: loa đã mở (${now}).`);
+    }
+    pwLatchedPrev = latched;
+    if (pwState) {
+      if (fresh && seen) pwState.count += 1;
+      pwState.latched = latched ? 1 : 0;
+      renderPwUi();
+    }
+    return r;
+  };
+  const baseRenderVx = renderVxUi;
+  renderVxUi = function (...args) {
+    const r = baseRenderVx(...args);
+    renderPwUi();
+    return r;
+  };
+  const baseDisc = applyBleDisconnectedState;
+  applyBleDisconnectedState = function (...args) {
+    pwState = null;
+    pwMissing = false;
+    pwLatchedPrev = null;
+    clearTimeout(pwMissTimer);
+    return baseDisc(...args);
+  };
 }
 renderVxUi();
